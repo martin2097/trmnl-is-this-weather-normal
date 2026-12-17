@@ -329,7 +329,7 @@ def _worker_daily(response, expected_kind):
     return canonical
 
 
-def _daily_rows(daily, utc_offset=0, require_all_values=True):
+def _daily_rows(daily, utc_offset=0, climate=False):
     """Convert canonical daily arrays into a strict date -> values map."""
     rows = {}
     times = daily["time"]
@@ -341,8 +341,13 @@ def _daily_rows(daily, utc_offset=0, require_all_values=True):
         if d is None or d in rows:
             raise ValueError("Daily data contains an invalid or duplicate date")
         values = (_f(tmax_l[i]), _f(tmin_l[i]), _f(prcp_l[i]))
-        if require_all_values and any(value is None for value in values):
-            raise ValueError("Daily data contains an invalid value")
+        # Some time zones have no complete precipitation total on ERA5's
+        # first local day. Keep both temperatures and never infer zero rain.
+        first_day_gap = (climate and d == datetime.date(CLIMATE_FIRST_YEAR, 1, 1)
+                         and prcp_l[i] is None)
+        for value in (values[:2] if first_day_gap else values):
+            if value is None or not float("-inf") < value < float("inf"):
+                raise ValueError("Daily data contains an invalid value")
         rows[d] = values
     return rows
 
@@ -422,6 +427,19 @@ def _validate_worker_metadata(responses, lat, lon, forecast, today):
         bucket = item.get("bucket")
         if not isinstance(bucket, dict):
             raise ValueError("Climate cache bucket metadata is missing")
+        if item.get("status") == "stale":
+            # Only an adjacent, individually validated snapshot can bridge a
+            # rollover. Check its actual rows against today's needs below.
+            requested = item.get("requested_bucket")
+            if not isinstance(requested, dict):
+                raise ValueError("Missing requested climate bucket")
+            start = datetime.date.fromisoformat(requested.get("start"))
+            end = datetime.date.fromisoformat(requested.get("end"))
+            if (not start <= today <= end or (end - start).days != 13 or
+                    bucket.get("start") != (start - datetime.timedelta(days=14)).isoformat() or
+                    bucket.get("end") != (start - datetime.timedelta(days=1)).isoformat()):
+                raise ValueError("Invalid previous climate bucket")
+            bucket = requested
         bucket_keys.append((bucket.get("start"), bucket.get("end")))
     if next_year != today.year or len(set(bucket_keys)) != 1:
         raise ValueError("Climate cache coverage metadata is inconsistent")
@@ -470,8 +488,10 @@ def _build_windowed_climate_indexes(parts, today):
     by_date = {}
     for part in parts:
         daily = _worker_daily(part, "climate")
-        rows = _daily_rows(daily)
+        rows = _daily_rows(daily, climate=True)
         for d, values in rows.items():
+            if not part["year_start"] <= d.year <= part["year_end"]:
+                raise ValueError("Climate day outside its partition")
             if d in by_date:
                 raise ValueError("Climate cache parts overlap")
             by_date[d] = values
@@ -501,7 +521,11 @@ def _build_windowed_climate_indexes(parts, today):
         except ValueError:
             anchor = datetime.date(year, today.month, 28)
         for offset in range(-13, CLIMATE_REQUIRED_FUTURE_DAYS + 1):
-            required.add(anchor + datetime.timedelta(days=offset))
+            day = anchor + datetime.timedelta(days=offset)
+            # The first and last archive years have partial rain windows.
+            # _rain7_history only uses complete windows inside this interval.
+            if CLIMATE_FIRST_YEAR <= day.year < today.year:
+                required.add(day)
     if not required.issubset(by_date):
         raise ValueError("Climate cache coverage is incomplete")
 
@@ -1233,7 +1257,8 @@ def run(input):
         wettest_all_time = False
         today_prcp_for_compare = precip_today_mm if precip_today_mm is not None else 0.0
         rain_beaten_mark = None
-        if same_date_wet and today_prcp_for_compare >= RAIN_DAY_RECORD_FLOOR_MM:
+        if (same_date_wet and len(same_date_wet) == len(same_date_full) and
+                today_prcp_for_compare >= RAIN_DAY_RECORD_FLOOR_MM):
             max_wet = max(pr for (_, pr) in same_date_wet)
             if today_prcp_for_compare >= max_wet:
                 wettest_all_time = True
@@ -1248,7 +1273,15 @@ def run(input):
         # --- rain-week (R7) tier eligibility, evaluated for both the actual
         # r7_total and, for the "decisive forecast" prefix rule (METHODOLOGY
         # section 5 final paragraph), for r7_locked alone ---
+        # A missing Jan 1 total prevents ranking the Jan 1–7 week. The
+        # percentile still uses every complete observed window.
+        first_day = datetime.date(CLIMATE_FIRST_YEAR, 1, 1)
+        gap_affects_rank = (first_day in by_date and by_date[first_day][2] is None
+                            and today.month == 1 and today.day <= 14)
+
         def _rain7_record_top3(hist, r7_value):
+            if gap_affects_rank:
+                return False
             return r7_value >= RAIN7_RECORD_FLOOR_MM and (hist["is_record"] or (hist["rank"] is not None and hist["rank"] <= 3))
 
         def _rain7_since(hist, r7_value):
